@@ -1,0 +1,5 @@
+- Код `rusmorph` распространяется по [лицензии MIT](LICENSE-MIT).
+- Правила склонения ФИО и определения пола взяты из [проекта «Петрович»](https://github.com/petrovich/petrovich-rules) и дополнены в `rusmorph`. © 2013 Petrovich Developers. [Лицензия MIT](LICENSE-petrovich).
+- Словарь `ru.dict` основан на [OpenCorpora](https://github.com/OpenCorpora/opencorpora) и включает дополнения и исправления `rusmorph`. [Лицензия CC BY-SA 3.0](LICENSE-CC-BY-SA-3.0).
+- Словарь имен, фамилий и отчеств `ru-names.dict` ([CC BY-SA 4.0](LICENSE-CC-BY-SA-4.0)) составлен по данным [OpenCorpora](https://github.com/OpenCorpora/opencorpora) ([CC BY-SA 3.0](LICENSE-CC-BY-SA-3.0)), [русского Викисловаря](https://ru.wiktionary.org/) ([архив Wikimedia](https://dumps.wikimedia.org/ruwiktionary/), [CC BY-SA 4.0](LICENSE-CC-BY-SA-4.0)) и [реестра МСП ФНС России](https://www.nalog.gov.ru/opendata/7707329152-rsmp/).
+- Для реестра МСП действуют [условия использования открытых данных ФНС](https://www.nalog.gov.ru/files/tipovye_usloviya_od.pdf).

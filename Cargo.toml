@@ -1,0 +1,24 @@
+[package]
+name = "rusmorph"
+version = "0.1.0"
+description = "Библиотека на Rust для морфологического анализа русского языка. Склоняет слова и ФИО по падежам, находит начальные формы слов, согласовывает слова с числом и предлагает варианты исправления опечаток. Словари и правила встроены в пакет. Сторонние крейты не требуются."
+edition = "2024"
+rust-version = "1.88"
+license = "MIT AND CC-BY-SA-3.0 AND CC-BY-SA-4.0"
+documentation = "https://docs.rs/rusmorph"
+authors = ["Dmitry Slyusarev"]
+readme = "README.md"
+keywords = ["russian", "morphology", "nlp", "inflection", "spellcheck"]
+categories = ["text-processing"]
+include = [
+    "/README.md",
+    "/NOTICE.md",
+    "/LICENSE-*",
+    "src/**",
+    "rules/**",
+    "data/*.dict",
+]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
