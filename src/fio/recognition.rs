@@ -9,8 +9,8 @@ use super::{
     DeclensionModel, Error, Fio, Gender, Notice, NoticeKind, Part, PartKind, TURKIC_DAUGHTER_WORDS,
     TURKIC_SON_WORDS, ends_with_any, inflected_as, is_patronymic_like, is_turkic_patronymic,
 };
-use crate::dict::{NameGender, NameKind};
-use crate::{Analyzer, Grammeme};
+use crate::dict::{NameGender, NameInfo, NameKind};
+use crate::{Analyzer, Grammeme, Method};
 
 impl Fio {
     /// Распознает части ФИО, сохраняя их порядок.
@@ -66,7 +66,7 @@ impl Fio {
         let mut parts = Vec::with_capacity(tokens.len());
         for (index, (token, &kind)) in tokens.into_iter().zip(order).enumerate() {
             let inflection_kind = inflected_as(kind, &token.lower);
-            if !token.scores.is_attested(inflection_kind) {
+            if token.needs_layout_notice(morph, inflection_kind) {
                 layout_notices.push(Notice::new(NoticeKind::LayoutGuessed, token.text.as_str()));
             }
             let detected_kind = match declension {
@@ -205,6 +205,7 @@ struct Scores {
     patronymic: i32,
     is_surname_attested: bool,
     is_name_attested: bool,
+    is_hyphenated_homonym: bool,
     // Для этого признака достаточно характерного окончания отчества.
     is_patronymic_attested: bool,
     // Отчество распознано по словарю, базе имен, инициалу или тюркской форме.
@@ -245,6 +246,20 @@ impl ScoredPart {
             scores,
         }
     }
+
+    fn needs_layout_notice(&self, morph: &ParseCache<'_>, kind: PartKind) -> bool {
+        if !self.scores.is_attested(kind) {
+            return true;
+        }
+        if !self.scores.is_hyphenated_homonym {
+            return false;
+        }
+        match kind {
+            PartKind::Surname => consistently_parses_as(morph, &self.lower, Grammeme::Name),
+            PartKind::FirstName => consistently_parses_as(morph, &self.lower, Grammeme::Surn),
+            PartKind::Patronymic => false,
+        }
+    }
 }
 
 fn classify(morph: &ParseCache<'_>, lower: &str) -> Scores {
@@ -280,28 +295,45 @@ fn classify(morph: &ParseCache<'_>, lower: &str) -> Scores {
     scores.is_patronymic_attested =
         has_dict_patronymic || is_initials || is_turkic_patronymic(lower);
     scores.is_patronymic_lexical = scores.is_patronymic_attested;
-    let mut name_weight = 0;
-    let weight = |info: crate::dict::NameInfo| 1 + i32::from(info.frequency_class);
-    if let Some(info) = morph
-        .names()
-        .lookup_normalized_raw(NameKind::FirstName, base)
-    {
-        name_weight = weight(info);
-        scores.name += name_weight;
-        scores.is_name_attested = true;
+    let names = morph.names();
+    let dictionary_weight = |kind, spelling: &str| {
+        names
+            .lookup_normalized_raw(kind, spelling)
+            .map_or(0, |entry: NameInfo| 1 + i32::from(entry.frequency_class))
+    };
+    let mut name_weight = dictionary_weight(NameKind::FirstName, base);
+    let mut surname_weight = dictionary_weight(NameKind::Surname, base);
+    if lower.contains('-') {
+        let full_name = dictionary_weight(NameKind::FirstName, lower);
+        let full_surname = dictionary_weight(NameKind::Surname, lower);
+        scores.is_hyphenated_homonym = full_name > 0 && full_surname > 0;
+        if full_name > 0 && full_name == full_surname {
+            let shared_gain = (full_name - name_weight.max(surname_weight)).max(0);
+            name_weight += shared_gain;
+            surname_weight += shared_gain;
+            scores.is_name_attested = true;
+            scores.is_surname_attested = true;
+        } else {
+            if full_name > name_weight
+                && (full_surname > 0 || !consistently_parses_as(morph, lower, Grammeme::Surn))
+            {
+                name_weight = full_name;
+            }
+            if full_surname > surname_weight
+                && (full_name > 0 || !consistently_parses_as(morph, lower, Grammeme::Name))
+            {
+                surname_weight = full_surname;
+            }
+        }
     }
-    if let Some(info) = morph.names().lookup_normalized_raw(NameKind::Surname, base) {
-        scores.surname += weight(info);
-        scores.is_surname_attested = true;
-    }
-    if let Some(info) = morph
-        .names()
-        .lookup_normalized_raw(NameKind::Patronymic, base)
-    {
-        scores.patronymic += weight(info);
-        scores.is_patronymic_attested = true;
-        scores.is_patronymic_lexical = true;
-    }
+    scores.is_name_attested |= name_weight > 0;
+    scores.is_surname_attested |= surname_weight > 0;
+    let patronymic_weight = dictionary_weight(NameKind::Patronymic, base);
+    scores.name += name_weight;
+    scores.surname += surname_weight;
+    scores.patronymic += patronymic_weight;
+    scores.is_patronymic_attested |= patronymic_weight > 0;
+    scores.is_patronymic_lexical |= patronymic_weight > 0;
 
     if is_patronymic_like(base) && (!is_turkic_patronymic_word(base) || is_patronymic_like(lower)) {
         scores.patronymic += PATRONYMIC_ENDING_WEIGHT;
@@ -317,6 +349,15 @@ fn classify(morph: &ParseCache<'_>, lower: &str) -> Scores {
         scores.is_surname_attested = true;
     }
     scores
+}
+
+fn consistently_parses_as(morph: &ParseCache<'_>, word: &str, role: Grammeme) -> bool {
+    let parses = morph.parse(word);
+    !parses.is_empty()
+        && parses.iter().all(|parse| {
+            (parse.is_known() || parse.method() == Method::KnownSuffix)
+                && parse.tag().contains(role)
+        })
 }
 
 const MAX_PARTS: usize = 3;
@@ -489,8 +530,8 @@ fn most_likely_order(
         ],
         _ => [false; 2],
     };
-    let mut best: Option<(i32, &'static [PartKind])> = None;
-    let mut best_with_surname_at_edge: Option<(i32, &'static [PartKind])> = None;
+    let mut best = None;
+    let mut best_with_surname_at_edge = None;
     for &order in orders {
         if order.iter().zip(tokens).any(|(&kind, token)| {
             kind != Patronymic && token.lower.contains(' ') && is_turkic_patronymic(&token.lower)
@@ -510,14 +551,20 @@ fn most_likely_order(
             .zip(tokens)
             .map(|(&kind, token)| token.scores.get(kind))
             .sum();
-        if best.is_none_or(|(best_total, _)| total > best_total) {
-            best = Some((total, order));
+        let supported_pair = matches!(order, [FirstName, Surname] | [Surname, FirstName])
+            && order
+                .iter()
+                .zip(tokens)
+                .all(|(&kind, token)| token.scores.is_attested(kind));
+        let rank = (total, supported_pair);
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, order));
         }
         if order.len() == 3
             && order[1] != Surname
-            && best_with_surname_at_edge.is_none_or(|(best_total, _)| total > best_total)
+            && best_with_surname_at_edge.is_none_or(|(best_rank, _)| rank > best_rank)
         {
-            best_with_surname_at_edge = Some((total, order));
+            best_with_surname_at_edge = Some((rank, order));
         }
     }
     // Фамилия может стоять между именем и отчеством. Если предполагаемое отчество
@@ -759,6 +806,140 @@ mod tests {
             surname.parts(),
             [Part::new(FirstName, "Мария"), Part::new(Surname, "Оглу")]
         );
+    }
+
+    #[test]
+    fn attested_surnames_are_recognized_in_both_orders() {
+        use PartKind::{FirstName, Surname};
+
+        let morph = crate::analyzer().unwrap();
+        for (given, surname) in [
+            ("Хорст", "Пройскер"),
+            ("Курт", "Мюллер-Райцнер"),
+            ("Маадыр-оол", "Бучукай"),
+            ("Байыр-оол", "Хумбун"),
+            ("Биче-оол", "Янчат"),
+        ] {
+            for (text, roles) in [
+                (format!("{given} {surname}"), [FirstName, Surname]),
+                (format!("{surname} {given}"), [Surname, FirstName]),
+            ] {
+                let result = morph.inflect_fio(&text).unwrap();
+                let actual: Vec<_> = result.parts.iter().map(|part| part.kind).collect();
+                assert_eq!(actual, roles, "{text}");
+                assert!(
+                    !result
+                        .forms
+                        .nominative
+                        .notices
+                        .iter()
+                        .any(|notice| notice.kind == crate::NoticeKind::LayoutGuessed
+                            && notice.fragment == surname),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hyphenated_names_and_surnames_keep_their_roles() {
+        use PartKind::{FirstName, Patronymic, Surname};
+
+        let morph = crate::analyzer().unwrap();
+        for (surname, name, patronymic) in [
+            ("Метке", "Адыг-оол", "Николаевич"),
+            ("Люндуп", "Кызыл-оол", "Климович"),
+            ("Шивит-Доржу", "Кудерек", "Менгиевич"),
+        ] {
+            let text = format!("{surname} {name}");
+            let parts = [
+                Part::new(Surname, surname),
+                Part::new(FirstName, name),
+                Part::new(Patronymic, patronymic),
+            ];
+            let short = morph.parse_fio(&text).unwrap();
+            assert_eq!(short.parts(), &parts[..2], "{text}");
+            let full = format!("{text} {patronymic}");
+            assert_eq!(morph.parse_fio(&full).unwrap().parts(), parts, "{full}");
+        }
+    }
+
+    #[test]
+    fn hyphenated_homonyms_warn_when_the_chosen_role_conflicts_with_the_word_parse() {
+        use crate::{Case, NoticeKind};
+        use PartKind::{FirstName, Surname};
+
+        let morph = crate::analyzer().unwrap();
+        for (text, spelling, role, expect_notice) in [
+            ("Иван Адар-Оол", "Адар-Оол", Surname, true),
+            ("Адар-Оол Иванов", "Адар-Оол", FirstName, false),
+            ("Иван Биче-оол", "Биче-оол", Surname, true),
+            ("Иванов Абдул-Рахман", "Абдул-Рахман", FirstName, true),
+            ("Иван Абдул-Рахман", "Абдул-Рахман", Surname, false),
+        ] {
+            let parsed = morph.parse_fio(text).unwrap();
+            assert!(
+                parsed.parts().contains(&Part::new(role, spelling)),
+                "{text}"
+            );
+            let is_layout_notice = |notice: &crate::Notice| {
+                notice.kind == NoticeKind::LayoutGuessed && notice.fragment == spelling
+            };
+            assert_eq!(
+                parsed.notices().iter().any(is_layout_notice),
+                expect_notice,
+                "{text}"
+            );
+            for case in Case::ALL {
+                let form = parsed.inflect(case).unwrap();
+                assert_eq!(
+                    form.notices.iter().any(is_layout_notice),
+                    expect_notice,
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn surname_homonyms_remain_available_as_patronymics() {
+        use PartKind::{FirstName, Patronymic};
+
+        let morph = crate::analyzer().unwrap();
+        for (name, patronymic) in [
+            ("Иван", "Петрович"),
+            ("Ольга", "Петровна"),
+            ("Кок-Кыс", "Здововна"),
+            ("Владислав", "Шаевич"),
+            ("Константин", "Евтихович"),
+            ("Бер", "Мовшевич"),
+            ("Слава", "Пиневич"),
+            ("Николай", "Прокопович"),
+            ("Ежи", "Федорович"),
+            ("Ежи", "Фёдорович"),
+        ] {
+            let text = format!("{name} {patronymic}");
+            let result = morph.parse_fio(&text).unwrap();
+            assert_eq!(
+                result.parts(),
+                [
+                    Part::new(FirstName, name),
+                    Part::new(Patronymic, patronymic)
+                ],
+                "{text}"
+            );
+        }
+        for text in ["Ежи Федорович Иванов", "Николай Прокопович Иванов"]
+        {
+            let result = morph.parse_fio(text).unwrap();
+            assert_eq!(result.parts()[1].kind, Patronymic, "{text}");
+        }
+        let parts = [
+            Part::new(FirstName, "Николай"),
+            Part::new(Patronymic, "Прокопович"),
+        ];
+        let result = morph.parse_fio(crate::FioInput::parts(&parts)).unwrap();
+        assert_eq!(result.parts(), parts);
     }
 
     #[test]
